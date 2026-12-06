@@ -23,8 +23,10 @@ services:
     environment:
       VAULT_ADDR: ${VAULT_ADDR:?Set VAULT_ADDR before starting Docker Compose}
     secrets:
-      - source: vault-token
-        target: vault-token
+      - source: vault-role-id
+        target: vault-role-id
+      - source: vault-secret-id
+        target: vault-secret-id
     volumes:
       - ./vault-agent/agent.hcl:/vault/config/agent.hcl:ro
       - ./vault-agent/templates:/vault/templates:ro
@@ -51,5 +53,7 @@ volumes:
       o: size=16m,mode=0700
 
 secrets:
-  vault-token:
-    file: ${VAULT_TOKEN_FILE:-./vault-agent/.vault-token}
+  vault-role-id:
+    file: ${VAULT_ROLE_ID_FILE:-./vault-agent/role-id.token}
+  vault-secret-id:
+    file: ${VAULT_SECRET_ID_FILE:-./vault-agent/secret-id.token}
