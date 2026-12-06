@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 import argparse
+import base64
 import datetime
 import fcntl
 import json
@@ -7,6 +8,7 @@ import os
 from pathlib import Path
 from urllib.parse import urlsplit
 import re
+import stat
 import subprocess
 import syslog
 import tempfile
@@ -14,7 +16,6 @@ import time
 import uuid
 
 HOME = Path(__file__).resolve().parent
-TOKEN = HOME / "issuer.token"
 PENDING = HOME / "pending.json"
 AGENT = "nextjs-ui-vault-agent"
 IMAGE = "hashicorp/vault:1.21.4"
@@ -154,6 +155,59 @@ def remove_secret(role, token, value):
     write_vault(role + "/secret-id/destroy", token, {"secret_id": value}, missing=True)
 
 
+def jwt_part(value):
+    return base64.urlsafe_b64encode(value).rstrip(b"=")
+
+
+def issuer_token():
+    mount = os.environ.get("NEXTJS_ROTATOR_JWT_MOUNT", "")
+    role = os.environ.get("NEXTJS_ROTATOR_JWT_ROLE", "")
+    issuer_name = os.environ.get("NEXTJS_ROTATOR_JWT_ISSUER", "")
+    audience = os.environ.get("NEXTJS_ROTATOR_JWT_AUDIENCE", "")
+    policy = os.environ.get("NEXTJS_ROTATOR_POLICY", "")
+    if not all(re.fullmatch(r"[A-Za-z0-9_.-]+", value) for value in (mount, role, policy)):
+        raise RotationError("Set the rotator JWT mount, login role, and policy names")
+    if not issuer_name or not audience:
+        raise RotationError("Set the rotator JWT issuer and audience")
+
+    key = HOME / "jwt-signing.pem"
+    try:
+        attributes = key.lstat()
+    except FileNotFoundError:
+        raise RotationError("The rotator signing key is missing") from None
+    if (
+        not stat.S_ISREG(attributes.st_mode)
+        or stat.S_IMODE(attributes.st_mode) != 0o600
+        or attributes.st_uid != os.getuid()
+    ):
+        raise RotationError("The signing key must be a regular mode-0600 file owned by the job user")
+
+    now = int(time.time())
+    claims = {
+        "iss": issuer_name, "aud": audience, "sub": role,
+        "iat": now, "exp": now + 120, "jti": str(uuid.uuid4()),
+    }
+    parts = ({"alg": "RS256", "typ": "JWT"}, claims)
+    message = b".".join(jwt_part(json.dumps(part, separators=(",", ":")).encode()) for part in parts)
+    signature = subprocess.run(
+        ["openssl", "dgst", "-sha256", "-sign", str(key)],
+        input=message, capture_output=True, timeout=15,
+    )
+    if signature.returncode or not signature.stdout:
+        raise RotationError("Could not sign the Vault login request")
+
+    jwt = (message + b"." + jwt_part(signature.stdout)).decode("ascii")
+    response = write_vault(f"auth/{mount}/login", "", {"role": role, "jwt": jwt})
+    auth = response.get("auth") or {}
+    if (
+        set(auth.get("policies", ())) != {policy}
+        or not 0 < auth.get("lease_duration", 0) <= 300
+        or not auth.get("client_token")
+    ):
+        raise RotationError("Vault returned an unexpected rotator policy or lease")
+    return auth["client_token"]
+
+
 def rotate(force):
     role_name = os.environ.get("NEXTJS_VAULT_APPROLE", "")
     app_policy = os.environ.get("NEXTJS_VAULT_APP_POLICY", "")
@@ -164,8 +218,7 @@ def rotate(force):
     if endpoint.scheme != "https" or not endpoint.hostname or endpoint.username is not None:
         raise RotationError("Set an HTTPS health URL without credentials")
     role = "auth/approle/role/" + role_name
-    issuer = TOKEN.read_text().strip()
-    vault(["token", "renew", "-format=json"], issuer)
+    issuer = issuer_token()
     current = secret_id(credential_file(SECRET_FILE))
     if PENDING.exists():
         pending = json.loads(PENDING.read_text())
